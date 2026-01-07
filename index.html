@@ -89,10 +89,10 @@
 </head>
 <body>
 <div id="container">
-  <h1>Ước lượng khoảng cách mắt (PD = 60mm, FOV ≈ 70°)</h1>
+  <h1>Ước lượng khoảng cách mắt (PD = 60mm, FOV auto theo thiết bị)</h1>
   <p>
     Nhấn <b>Bật camera</b>, đưa mặt vào khung.<br/>
-    App sẽ dùng khoảng cách hai mắt (PD) trung bình 60mm + FOV camera giả định 70° để ước lượng khoảng cách (cm).
+    App sẽ dùng khoảng cách hai mắt (PD) trung bình 60mm + FOV camera <b>ước lượng theo loại thiết bị</b> để ước lượng khoảng cách (cm).
   </p>
 
   <button id="startButton">Bật camera</button>
@@ -115,7 +115,7 @@
   </div>
 
   <div class="small-text">
-    Đây là ước lượng dựa trên PD trung bình 60mm và FOV giả định 70° – không phải số đo y khoa chính xác.<br/>
+    Đây là ước lượng dựa trên PD trung bình 60mm và FOV giả định theo loại thiết bị – không phải số đo y khoa chính xác.<br/>
     Mặc định: khoảng cách “đẹp” ~ <b>40cm ± 25%</b> để test thị lực gần (bạn có thể chỉnh trong code).
   </div>
 
@@ -142,9 +142,57 @@
   let lastVideoTime = -1;
 
   // ---- Tham số vật lý giả định ----
-  const PD_MEAN_MM   = 90;  // PD trung bình (khoảng cách hai mắt) ~ 60mm
-  const FOV_H_DEG    = 70;  // FOV ngang camera trước, giả định
-  const FOV_H_RAD    = FOV_H_DEG * Math.PI / 180;
+  const PD_MEAN_MM = 70; // PD trung bình (khoảng cách hai mắt) ~ 60mm
+
+  // FOV presets theo loại thiết bị (ước lượng)
+  const FOV_PRESETS = {
+    iphone: 80,         // iPhone camera trước thường ~75–85°
+    ipad: 70,           // iPad front camera
+    android_phone: 75,  // Android phone phổ biến
+    android_tablet: 68, // Android tablet
+    desktop: 65,        // laptop / PC webcam
+    unknown: 70,        // fallback
+  };
+
+  function detectDeviceType() {
+    const ua = navigator.userAgent || navigator.vendor || window.opera;
+
+    const isIOS = /iPad|iPhone|iPod/.test(ua) && !window.MSStream;
+    const isIPad =
+      /iPad/.test(ua) ||
+      (isIOS && /Macintosh/.test(ua) && "ontouchend" in document);
+    const isIPhone = isIOS && !isIPad;
+    const isAndroid = /Android/.test(ua);
+    const isMobile = /Mobi|Android/i.test(ua);
+
+    if (isIPhone) return "iphone";
+    if (isIPad) return "ipad";
+    if (isAndroid && isMobile) return "android_phone";
+    if (isAndroid && !isMobile) return "android_tablet";
+
+    return "desktop";
+  }
+
+  function getApproxFovDeg() {
+    const type = detectDeviceType();
+    switch (type) {
+      case "iphone":
+        return FOV_PRESETS.iphone;
+      case "ipad":
+        return FOV_PRESETS.ipad;
+      case "android_phone":
+        return FOV_PRESETS.android_phone;
+      case "android_tablet":
+        return FOV_PRESETS.android_tablet;
+      case "desktop":
+        return FOV_PRESETS.desktop;
+      default:
+        return FOV_PRESETS.unknown;
+    }
+  }
+
+  const FOV_H_DEG = getApproxFovDeg();            // FOV ngang camera, tự ước lượng theo device
+  const FOV_H_RAD = FOV_H_DEG * Math.PI / 180;
 
   // ---- Mục tiêu distance “đẹp” cho test thị lực gần ----
   const TARGET_DIST_CM = 40;      // khoảng cách mong muốn
@@ -332,10 +380,11 @@
     setStatus(statusText, statusType);
 
     debugDiv.textContent =
-      `pdNorm (raw):   ${pdNormRaw.toFixed(4)}\n` +
-      `pdNorm (smooth):${pdNorm.toFixed(4)}\n` +
-      `PD_MEAN_MM:     ${PD_MEAN_MM} mm\n` +
-      `FOV_H_DEG:      ${FOV_H_DEG}°`;
+      `DeviceType:      ${detectDeviceType()}\n` +
+      `pdNorm (raw):    ${pdNormRaw.toFixed(4)}\n` +
+      `pdNorm (smooth): ${pdNorm.toFixed(4)}\n` +
+      `PD_MEAN_MM:      ${PD_MEAN_MM} mm\n` +
+      `FOV_H_DEG:       ${FOV_H_DEG}°`;
 
     ctx.restore();
   }
