@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <title>Ước lượng khoảng cách mắt (PD trung bình 60mm)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    body {
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      margin: 0;
+      padding: 16px;
+      background: #111;
+      color: #f5f5f5;
+    }
+    h1 {
+      font-size: 20px;
+      margin-bottom: 8px;
+    }
+    #container {
+      max-width: 520px;
+      margin: 0 auto;
+    }
+    #video-wrapper {
+      position: relative;
+      width: 100%;
+      max-width: 480px;
+      margin-top: 12px;
+      background: #000;
+    }
+    video, canvas {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+    #overlay-text {
+      position: absolute;
+      left: 8px;
+      top: 8px;
+      padding: 4px 8px;
+      background: rgba(0,0,0,0.6);
+      border-radius: 4px;
+      font-size: 12px;
+      line-height: 1.3;
+    }
+    #status {
+      margin-top: 12px;
+      padding: 8px;
+      border-radius: 4px;
+      font-size: 14px;
+      background: #222;
+    }
+    #status.ok {
+      border: 1px solid #2ecc71;
+      color: #2ecc71;
+    }
+    #status.warn {
+      border: 1px solid #e67e22;
+      color: #e67e22;
+    }
+    #status.error {
+      border: 1px solid #e74c3c;
+      color: #e74c3c;
+    }
+    button {
+      padding: 8px 12px;
+      font-size: 14px;
+      border-radius: 4px;
+      border: none;
+      cursor: pointer;
+      background: #3498db;
+      color: #fff;
+    }
+    button:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
+    .small-text {
+      font-size: 12px;
+      opacity: 0.8;
+      margin-top: 4px;
+    }
+    #debug {
+      margin-top: 8px;
+      font-size: 11px;
+      white-space: pre-line;
+      opacity: 0.7;
+    }
+  </style>
+</head>
+<body>
+<div id="container">
+  <h1>Ước lượng khoảng cách mắt (PD = 60mm, FOV ≈ 70°)</h1>
+  <p>
+    Nhấn <b>Bật camera</b>, đưa mặt vào khung.<br/>
+    App sẽ dùng khoảng cách hai mắt (PD) trung bình 60mm + FOV camera giả định 70° để ước lượng khoảng cách (cm).
+  </p>
+
+  <button id="startButton">Bật camera</button>
+  <div class="small-text">
+    Nên mở qua http://localhost (vd: <code>python -m http.server 8000</code>),
+    tránh mở trực tiếp bằng <code>file://</code>.
+  </div>
+
+  <div id="video-wrapper">
+    <video id="webcam" autoplay playsinline muted></video>
+    <canvas id="output_canvas"></canvas>
+    <div id="overlay-text">
+      PD_norm: <span id="pdRatio">--</span>%<br/>
+      Distance (≈): <span id="distanceCm">--</span> cm
+    </div>
+  </div>
+
+  <div id="status" class="error">
+    Chưa bật camera.
+  </div>
+
+  <div class="small-text">
+    Đây là ước lượng dựa trên PD trung bình 60mm và FOV giả định 70° – không phải số đo y khoa chính xác.<br/>
+    Mặc định: khoảng cách “đẹp” ~ <b>40cm ± 25%</b> để test thị lực gần (bạn có thể chỉnh trong code).
+  </div>
+
+  <div id="debug"></div>
+</div>
+
+<script type="module">
+  // Import MediaPipe Tasks Vision
+  import vision from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3";
+  const { FaceLandmarker, FilesetResolver, DrawingUtils } = vision;
+
+  const startButton = document.getElementById("startButton");
+  const video       = document.getElementById("webcam");
+  const canvas      = document.getElementById("output_canvas");
+  const ctx         = canvas.getContext("2d");
+
+  const pdRatioSpan  = document.getElementById("pdRatio");
+  const distanceSpan = document.getElementById("distanceCm");
+  const statusDiv    = document.getElementById("status");
+  const debugDiv     = document.getElementById("debug");
+
+  let faceLandmarker = null;
+  let running = false;
+  let lastVideoTime = -1;
+
+  // ---- Tham số vật lý giả định ----
+  const PD_MEAN_MM   = 90;  // PD trung bình (khoảng cách hai mắt) ~ 60mm
+  const FOV_H_DEG    = 70;  // FOV ngang camera trước, giả định
+  const FOV_H_RAD    = FOV_H_DEG * Math.PI / 180;
+
+  // ---- Mục tiêu distance “đẹp” cho test thị lực gần ----
+  const TARGET_DIST_CM = 40;      // khoảng cách mong muốn
+  const TARGET_TOL     = 0.25;    // ±25%
+
+  // Smoothing PD_norm
+  let pdHistory = [];
+  const PD_HISTORY_SIZE = 10;
+  let currentPdNorm = null;
+
+  function setStatus(text, type) {
+    statusDiv.textContent = text;
+    statusDiv.className = "";
+    statusDiv.classList.add(type);
+  }
+
+  async function initFaceLandmarker() {
+    const filesetResolver = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
+    );
+
+    faceLandmarker = await FaceLandmarker.createFromOptions(filesetResolver, {
+      baseOptions: {
+        modelAssetPath:
+          "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+        delegate: "GPU"
+      },
+      runningMode: "VIDEO",
+      numFaces: 1,
+      outputFaceBlendshapes: false,
+      outputFacialTransformationMatrixes: false
+    });
+
+    console.log("FaceLandmarker ready");
+  }
+
+  async function startCamera() {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: "user",
+        width:  { ideal: 480 },
+        height: { ideal: 480 }
+      },
+      audio: false
+    });
+    video.srcObject = stream;
+
+    return new Promise((resolve) => {
+      video.onloadedmetadata = () => {
+        video.play();
+        resolve();
+      };
+    });
+  }
+
+  function resizeCanvasToVideo() {
+    const w = video.videoWidth;
+    const h = video.videoHeight;
+    if (w && h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+  }
+
+  // Tính PD_norm theo chiều ngang (normalized 0–1)
+  // Dùng vài landmark quanh mắt; ở đây dùng 33/133 (mắt trái) và 362/263 (mắt phải)
+  function computePdNormX(landmarks) {
+    if (!landmarks[33] || !landmarks[133] || !landmarks[362] || !landmarks[263]) {
+      return null;
+    }
+    const L_outer = landmarks[33];
+    const L_inner = landmarks[133];
+    const R_inner = landmarks[362];
+    const R_outer = landmarks[263];
+
+    const leftCenter = {
+      x: (L_outer.x + L_inner.x) / 2,
+      y: (L_outer.y + L_inner.y) / 2,
+    };
+    const rightCenter = {
+      x: (R_inner.x + R_outer.x) / 2,
+      y: (R_inner.y + R_outer.y) / 2,
+    };
+
+    const dx = leftCenter.x - rightCenter.x; // normalized theo width
+    const pdNormX = Math.abs(dx); // 0–1
+    return pdNormX;
+  }
+
+  function smoothPdNorm(pdNorm) {
+    pdHistory.push(pdNorm);
+    if (pdHistory.length > PD_HISTORY_SIZE) {
+      pdHistory.shift();
+    }
+    const sum = pdHistory.reduce((a, b) => a + b, 0);
+    return sum / pdHistory.length;
+  }
+
+  function estimateDistanceCm(pdNorm) {
+    if (!pdNorm || pdNorm <= 0) return null;
+    // d_mm = PD_real / (2 * pdNorm * tan(FOV/2))
+    const d_mm = PD_MEAN_MM / (2 * pdNorm * Math.tan(FOV_H_RAD / 2));
+    return d_mm / 10; // mm → cm
+  }
+
+  function processResults(result) {
+    ctx.save();
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    if (!result || !result.faceLandmarks || result.faceLandmarks.length === 0) {
+      currentPdNorm = null;
+      pdHistory = [];
+      pdRatioSpan.textContent  = "--";
+      distanceSpan.textContent = "--";
+      setStatus("Không thấy khuôn mặt. Hãy đưa mặt vào khung.", "error");
+      debugDiv.textContent = "";
+      ctx.restore();
+      return;
+    }
+
+    const landmarks = result.faceLandmarks[0];
+
+    // Vẽ mesh để debug
+    const drawingUtils = new DrawingUtils(ctx);
+    drawingUtils.drawConnectors(
+      landmarks,
+      FaceLandmarker.FACE_LANDMARKS_TESSELATION,
+      { color: "#C0C0C070", lineWidth: 1 }
+    );
+    drawingUtils.drawConnectors(
+      landmarks,
+      FaceLandmarker.FACE_LANDMARKS_FACE_OVAL,
+      { color: "#E0E0E0", lineWidth: 2 }
+    );
+
+    // PD_norm theo chiều ngang
+    const pdNormRaw = computePdNormX(landmarks);
+    if (!pdNormRaw) {
+      currentPdNorm = null;
+      pdHistory = [];
+      pdRatioSpan.textContent  = "--";
+      distanceSpan.textContent = "--";
+      setStatus("Không lấy được khoảng cách hai mắt (PD).", "error");
+      debugDiv.textContent = "";
+      ctx.restore();
+      return;
+    }
+
+    const pdNorm = smoothPdNorm(pdNormRaw);
+    currentPdNorm = pdNorm;
+
+    pdRatioSpan.textContent = (pdNorm * 100).toFixed(2);
+
+    const estDistCm = estimateDistanceCm(pdNorm);
+    if (estDistCm) {
+      distanceSpan.textContent = estDistCm.toFixed(1);
+    } else {
+      distanceSpan.textContent = "--";
+    }
+
+    // Đánh giá so với TARGET_DIST_CM
+    let statusText = "";
+    let statusType = "warn";
+
+    if (!estDistCm) {
+      statusText = "Không tính được khoảng cách. Hãy giữ mặt trong khung.";
+      statusType = "error";
+    } else {
+      const D = estDistCm;
+      const D_min = TARGET_DIST_CM * (1 - TARGET_TOL);
+      const D_max = TARGET_DIST_CM * (1 + TARGET_TOL);
+
+      if (D < D_min) {
+        statusText = `Đang quá GẦN (≈ ${D.toFixed(1)} cm). Hãy lùi ra xa.`;
+        statusType = "warn";
+      } else if (D > D_max) {
+        statusText = `Đang quá XA (≈ ${D.toFixed(1)} cm). Hãy tiến lại gần.`;
+        statusType = "warn";
+      } else {
+        statusText = `Khoảng cách OK (≈ ${D.toFixed(1)} cm). Có thể chạy test thị lực.`;
+        statusType = "ok";
+      }
+    }
+
+    setStatus(statusText, statusType);
+
+    debugDiv.textContent =
+      `pdNorm (raw):   ${pdNormRaw.toFixed(4)}\n` +
+      `pdNorm (smooth):${pdNorm.toFixed(4)}\n` +
+      `PD_MEAN_MM:     ${PD_MEAN_MM} mm\n` +
+      `FOV_H_DEG:      ${FOV_H_DEG}°`;
+
+    ctx.restore();
+  }
+
+  function renderLoop() {
+    if (!running || !faceLandmarker) return;
+
+    if (video.readyState === 4) {
+      resizeCanvasToVideo();
+      const nowInMs = performance.now();
+
+      if (video.currentTime !== lastVideoTime) {
+        lastVideoTime = video.currentTime;
+        const result = faceLandmarker.detectForVideo(video, nowInMs);
+        processResults(result);
+      }
+    }
+
+    requestAnimationFrame(renderLoop);
+  }
+
+  startButton.addEventListener("click", async () => {
+    try {
+      startButton.disabled = true;
+      startButton.textContent = "Đang khởi tạo...";
+
+      setStatus("Đang bật camera và tải model...", "warn");
+
+      await startCamera();
+      await initFaceLandmarker();
+
+      running = true;
+      setStatus("Camera đã bật. Đưa mặt vào khung để xem khoảng cách ước lượng.", "warn");
+      startButton.textContent = "Camera đang bật";
+      renderLoop();
+    } catch (err) {
+      console.error(err);
+      setStatus("Lỗi: không bật được camera hoặc load model. Xem console.", "error");
+      startButton.disabled = false;
+      startButton.textContent = "Bật camera";
+    }
+  });
+</script>
+</body>
+</html>
